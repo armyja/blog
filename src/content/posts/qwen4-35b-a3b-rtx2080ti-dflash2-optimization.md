@@ -1,0 +1,118 @@
+---
+title: "单张 RTX 2080 Ti 跑 Qwen4-35B-A3B：从 131 到 184 tok/s"
+pubDate: '2026-12-06T08:16:00+08:00'
+draft: false
+author: "Armyja"
+tags: ["LLM", "Qwen4", "Strata", "DFlash2", "CUDA", "RTX 2080 Ti"]
+description: "在 22 GiB RTX 2080 Ti 和机械硬盘上部署 Qwen4-35B-A3B，记录显存分配、DFlash2 调优与单机实测结果。"
+---
+
+一张扩容到 22 GiB 的 RTX 2080 Ti，配上 94 GiB 内存和几块机械硬盘，能把 Qwen4-35B-A3B 跑到多快？在这台 Ubuntu 22.04 服务器上，四个固定任务的平均解码速度从 **130.7 提升到 183.8 tok/s**，其中数学样例达到 **246.6 tok/s**。最关键的一步是换成更小的草稿模型，把显存腾给主模型的专家权重。
+
+## 32 GB 权重怎么装进 22 GiB 显存
+
+我选了 `UD-IQ4_XS` GGUF。Abliterated 主分片来自 [SC117](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF)，与主分片配套的 PLE 表和视觉编码器在这次部署里复用了 [Unsloth 量化原版](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) 的文件。两套权重分目录存放，便于切回原版。复用其他版本的分片前要确认它们确实兼容。
+
+| 放在哪里 | 放什么 |
+| --- | --- |
+| 显存 | 主干和全部 10,240 个路由专家，另留空间给草稿模型和常驻 KV 缓存 |
+| 主机内存 | 约 10.7 GiB 的 PLE 查表，以及超过 32K 常驻窗口的 KV 和对话缓存 |
+| CPU | 视觉编码器，用 8 个线程运行 |
+| 机械硬盘 | 保存权重，启动时读入 |
+
+这台机器一次冷启动观察到约 **7 分钟**才报告可以生成。日常解码时把 PLE 放进内存，避免反复从机械硬盘读表。
+
+## DFlash2 为什么能提速
+
+1. **先缩小草稿模型。** 从 Q8_0 MTP 换成 Q4_0 DFlash2 后，草稿占用从 1,954 MiB 降到 326 MiB。路由专家由 9,686 个驻留增加到全部 10,240 个，Strata 日志也报告启用了专家全部驻留时的 CUDA Graph 路径。
+2. **再优化 Turing 的验证窗口。** [Strata #7927](https://github.com/Niko1221/Strata/pull/7927) 为 Qwen4 的 `q4_lite` 路径引入 CUDA DFlash2。[Strata #5137](https://github.com/Niko1221/Strata/pull/5137) 优化了 `sm_75` 上 5 到 8 列窗口的交错 MMVQ。草稿提出候选 token，主模型在一次前向中并行验证。
+3. **草稿侧用 55K 词表，KV 保留 INT8。** 草稿头从约 398 MiB 降到 89 MiB，保留了常用中文、英文和代码 token。更小的 42K 词表在混合任务里反而较慢。这个改动只作用于草稿侧。KV 则选了实测更快的 INT8，代码改写还可以利用 Suffix/Lookup 复用历史片段。
+
+## 实测结果
+
+以下是原始实验记录里的单机数据，单位为 tok/s。四项使用相同的目标权重和测试任务，关闭思考，`temperature=0`。
+
+| 方案阶段 | 中文长文 (`zh_long`) | 代码生成 (`code`) | 6.3K 找针 (`ctx5k`) | 数学推理 (`math`) | **4 项均值** | 相对基线增益 | 短提示首字延迟 | 剩余显存 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 官方 Strata `0.1.75.1`（原 MTP s2） | 118.1 | 125.3 | 111.2 | 130.3 | **121.2** | -7.3% | 0.49 s | 699 MiB |
+| 原基线 Strata `0.1.74`（原 MTP s2） | 118.7 | 135.8 | 126.4 | 142.0 | **130.7** | 基准 | 0.48 s | 697 MiB |
+| 调优 MTP（`0.1.75.1` + s3 + 55K 词表） | 121.8 | 142.3 | 130.1 | 154.1 | **137.1** | +4.9% | 0.42 s | 681 MiB |
+| DFlash2 Q8_0（PR `#7927` + 96K 词表） | 125.5 | 174.2 | 155.5 | 222.6 | **169.4** | +29.6% | 0.29 s | 987 MiB |
+| DFlash2 Q4_0（PR `#7927` + 96K 词表） | 130.8 | 176.8 | 157.0 | 224.0 | **172.2** | +31.8% | 0.31 s | 1,289 MiB |
+| **最终版：DFlash2 Q4_0 + PR `#5137` + 55K + Suffix** | **131.8** | **191.2** | **165.8** | **246.6** | **183.8** | **+40.6%**（比 `0.1.75.1` **+51.7%**） | **0.28 s** | **1,315 MiB** |
+
+代码重构样例跑到 **235.3 tok/s**，草稿接受率为 **85.3%**。另一项 16.7K 上下文找针测试的预填充为 **1,825.6 tok/s**，解码为 **165.3 tok/s**。开启高强度思考后，把温度从 0 改为 0.7，两个样例的吞吐降幅约为 6%。
+
+这些速度只代表这台机器和这组提示词。**246.6 tok/s 是单项成绩，183.8 tok/s 是四项平均**。128K 是启动配置的上限，文中列出的找针测试只覆盖到 16.7K。推测解码由主模型验证候选，这组实验记录的是速度，没有做系统的生成质量或逐 token 等价性评估。
+
+## 构建与启动
+
+下面保留实验时的源码分支和参数。复现时建议记录实际 checkout 的提交，因为分支和补丁内容会随上游更新。
+
+### 编译 sm_75 引擎
+
+
+```bash
+# 1. 拉取含 Qwen4 CUDA DFlash2 的 PR #7927 分支
+git clone --depth 1 --branch feat/cuda-dflash2-qwen4 \
+  https://github.com/ferstar/Strata.git strata-dflash2
+cd strata-dflash2
+
+# 2. 叠加 PR #5137（Turing sm_75 5~8 列交错 MMVQ）
+curl -fsSL https://github.com/Niko1221/Strata/pull/5137.patch -o pr5137.patch
+git apply --exclude='docs/*' --exclude='engine/src/kernels/mmvq_il_parity.cpp' pr5137.patch
+
+# 3. 仅编译 sm_75 + q4_lite 几何体
+cmake -S engine -B engine/build-q4lite-sm75 -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_GEOMETRY=q4_lite \
+  -DSTRATA_ENABLE_CUDA=ON \
+  -DSTRATA_NATIVE_EXPERTS=ON \
+  -DSTRATA_Q6K_EXPERTS=ON \
+  -DCMAKE_CUDA_ARCHITECTURES="75-real"
+cmake --build engine/build-q4lite-sm75 --target strata -j 28
+```
+
+### 2. 下载并打包 Q4_0 DFlash2 草稿模型（国内镜像）
+
+```bash
+export HF_ENDPOINT=https://hf-mirror.com
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Dflash2
+
+python3 terminal/tools/dflash2_pack.py \
+  ~/models/Qwen4-35B-A3B-Dflash2/model.safetensors \
+  ~/models/Qwen4-35B-A3B-Dflash2/config.json \
+  ~/models/Qwen4-35B-A3B-Dflash2/qwen4-dflash2.q4_0.pack \
+  --q4_0 --q4_0-selector
+```
+
+### 3. 生产关键启动参数
+
+```text
+--kv int8 --max-context 131072 --kv-resident 32768 --prefill 4096
+--draft dflash2
+--draft-model ~/models/Qwen4-35B-A3B-Dflash2/qwen4-dflash2.q4_0.pack
+--draft-fallback none
+--draft-tap block-input
+--spec 6 --draft-conf 0.35
+--mtp-draft-vocab ~/models/Qwen4-35B-A3B-Dflash2/draft_vocab_zh_55k.bin
+--vision
+```
+
+### 管理服务
+
+在这台服务器上，我用以下三个脚本管理同一个 Strata profile：
+
+```bash
+~/bin/start-qwen4-abliterated.sh
+~/bin/status-qwen4-abliterated.sh
+~/bin/stop-qwen4-abliterated.sh
+```
+
+状态脚本输出 JSON，看到 `generation_ready: true` 就可以开始调用。实机状态报告给出的 API 是 `http://127.0.0.1:8080`，OpenAI 兼容路径从 `/v1` 开始。
+
+## 参考
+
+- [Qwen4-35B-A3B 官方模型卡](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+- [DFlash2 草稿权重](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+- [Strata 草稿词表调优讨论](https://github.com/Niko1221/Strata/pull/7957)
