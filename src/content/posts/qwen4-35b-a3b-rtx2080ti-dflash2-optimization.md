@@ -1,10 +1,11 @@
 ---
-title: "单张 RTX 2080 Ti 跑 Qwen4-35B-A3B：从 131 到 184 tok/s"
+title: "单张 RTX 2080 Ti 跑 Qwen4-35B-A3B：从 131 到 184 tok/s，再到 BF16 PLE 与 256K 长上下文优化"
 pubDate: '2026-12-06T08:16:00+08:00'
+modDate: 2026-12-07T10:15:00+08:00
 draft: false
 author: "Armyja"
-tags: ["LLM", "Qwen4", "Strata", "DFlash2", "CUDA", "RTX 2080 Ti"]
-description: "在 22 GiB RTX 2080 Ti 和机械硬盘上部署 Qwen4-35B-A3B，记录显存分配、DFlash2 调优与单机实测结果。"
+tags: ["LLM", "Qwen4", "Strata", "DFlash2", "CUDA", "RTX 2080 Ti", "256K"]
+description: "在 22 GiB RTX 2080 Ti、94 GiB 内存和机械硬盘上部署 Qwen4-35B-A3B，完整记录 DFlash2 调优、无损 BF16 PLE 锁内存、256K 上下文扩展与多级前缀缓存实践。"
 ---
 
 一张扩容到 22 GiB 的 RTX 2080 Ti，配上 94 GiB 内存和几块机械硬盘，能把 Qwen4-35B-A3B 跑到多快？在这台 Ubuntu 22.04 服务器上，四个固定任务的平均解码速度从 **130.7 提升到 183.8 tok/s**，其中数学样例达到 **246.6 tok/s**。最关键的一步是换成更小的草稿模型，把显存腾给主模型的专家权重。
@@ -86,7 +87,7 @@ python3 terminal/tools/dflash2_pack.py \
   --q4_0 --q4_0-selector
 ```
 
-### 3. 生产关键启动参数
+### 3. 生产关键启动参数（初始 128K + 量化 PLE 版）
 
 ```text
 --kv int8 --max-context 131072 --kv-resident 32768 --prefill 4096
@@ -97,6 +98,82 @@ python3 terminal/tools/dflash2_pack.py \
 --spec 6 --draft-conf 0.35
 --mtp-draft-vocab ~/models/Qwen4-35B-A3B-Dflash2/draft_vocab_zh_55k.bin
 --vision
+```
+
+---
+
+## 后续无损深化优化：BF16 N-gram、256K 上下文与多级前缀缓存
+
+在跑通 `DFlash2 Q4_0 + 55K` 后，这台主机（94 GiB 内存 + 原厂 250 W 功耗限制 + 纯机械硬盘）继续做了一轮**不牺牲输出质量**的系统级调优，核心目标有三个：用大内存把 N-gram 表升回无损精度、把上下文拉到 256K，以及用缓存把超长上下文的二次等待降到亚秒级。
+
+### 1. PLE（N-gram）表无损升级为 BF16 并锁入物理内存
+
+最初部署使用的是从 `UD-IQ4_XS` 拆出的约 `10.7 GiB` 量化 PLE 表。既然主机有 `94 GiB` 内存，实际上可以直接挂载 Unsloth 原版仓库中未量化的 **`BF16` 第 3 分片**（`Qwen4-35B-A3B-BF16-00003-of-00003.gguf`，体积 `38.15 GiB`，`160,003,584` 行）。
+
+- **无需改包、原生兼容**：Strata 引擎的 `PleTable::open` 原生支持在 `--ple-gguf` 参数中直接读取 `BF16` 或 `Q8_0` 权重，主干与 `experts.bin` 完全无需重切。
+- **解除 memlock 上限**：通过 `/etc/security/limits.d/` 与启动脚本内的 `prlimit --memlock=unlimited`，将整张 **`38.15 GiB` BF16 PLE 表锁定在物理内存中**（实测引擎进程 `VmLck: 40,000,900 kB`），防止长时间运行或被高内存页缓存挤出到机械盘。同时 `experts.bin` 保持按需分配而不强行锁死，加上 `16.25 GiB` 专家区与流式 KV 后，系统仍留有约 **`29 GiB` 可用内存**。
+
+同套 4 项无思考任务（`reasoning_effort=off`）实测对比：
+
+| 指标 | 量化 PLE 基线 | 无损 BF16 PLE（锁内存） |
+|---|---:|---:|
+| 中文长文 (`zh_long`) | 131.8 tok/s | **130.1 tok/s** |
+| 代码生成 (`code`) | 191.2 tok/s | **189.6 tok/s** |
+| 6.3K 找针 (`ctx5k`) | 165.8 tok/s | **158.3 tok/s**（预填充 `1,790.5 tok/s`） |
+| 数学推理 (`math`) | 246.6 tok/s | **221.8 tok/s** |
+| **4 项均值** | **183.8 tok/s** | **175.0 tok/s** |
+
+解码均值仅微降约 `4.8%`，换来的是完全无损的 N-gram 查表精度（开启高强度思考时也维持在 ~`155 tok/s` 区间）。
+
+### 2. 上下文翻倍至 256K（`262144`）与极限长度实测
+
+直接将 `--max-context` 从 `131072` 提到 **`262144`（256K）**，显存里的常驻窗口 `--kv-resident` 保持 `32768`（INT8）：
+
+- **资源增量很克制**：主机侧 Pinned KV 从 `1.29 GiB` 翻倍至 **`2.58 GiB`**；显存仅多占约 **`198 MiB`**（10,240 个路由专家依然 **100% 驻留显存**，全套模型与 CUDA Graph 加载完占 `21,056 / 22,528 MiB`，空余 **`~1.1 GiB`**）。
+- **~248K 真实异构源码实测**：构造一份 **`247,554` tokens**（`cached_tokens = 0`）的无重复 C++ 源码并在前段 25K 处埋入随机 Needle，开启思考请求生成 `1,200` tokens（总上下文推至 **`248,754` tokens**）：
+  - **长程召回**：100% 准确命中并定位 25K 处埋入的测试标记；
+  - **冷预填充（Prefill）**：**`1,689.6 tok/s`**（TTFT `146.88 s`）；
+  - **输出解码（Decode）**：客户端流式实测 **`128.99 tok/s`**，引擎 `/v1/status` 统计 **`129.9 tok/s`**（DFlash2 + suffix 接受率 **`655 / 1,096` ≈ `59.8%`**）；
+  - **KV Streaming 表现**：虽然绝大部分 KV 放在主机内存里，稀疏索引器仍达到 **`89.93%`–`91.27%`** 的显存块命中率，有效控制了 PCIe 回拉开销。
+
+### 3. 不降质下的 Prefill 瓶颈剖析与缓存体系
+
+面对 250K 冷读约两分半的耗时，我用引擎的 `STRATA_PREFILL_TIMING=1` 做了阶段拆解（46K tokens）：**91% 以上耗时都落在 GPU 纯矩阵与注意力算力上**（专家 `gemm gate/up` 占 `33.8%`，Hyper-Connection 占 `27.6%`，QSA 注意力占 `16.4%`，GDN 线性递归占 `13.6%`），而主机 KV 传输准备只占 **`1.1%`（`248 ms`）**。
+
+虽然 Turing（`sm_75`）还提供了 `STRATA_BF16_TC=1` / `STRATA_PA_FAST=1` 等走 FP16 Tensor Core 的加速开关，但它们会改变截断与舍入顺序；为了**不降低生成质量**且兼顾老硬件安全（维持原厂 **`250 W`** 功耗墙，不拉升至 `280 W`），最终只保留了**100% 比特级无损**且聚焦**前缀与边界复用**的方案：
+
+1. **开启异步 KV 预取（`STRATA_KV_PREFETCH=1`）**：将跨内存读取 KV 的 DMA 上传放到独立流与计算重叠（实测将 `kv stage` 压缩至 `0 ms`，在 64-token 贪心等价校验下输出完全一致）。
+2. **开启消息边界快照（`STRATA_CACHE_MESSAGE_BOUNDARY=1`）**：针对 Agent 或对话仅微调最后一条提问的场景，在上一轮边界强制保留快照，避免十几万 token 的公共历史重算。实测约 20K 长前缀改发新提问时，首轮冷读 `10.07 s`，次轮命中 `19,819` tokens 仅重算末尾 `16` tokens，**耗时降至 `0.43 s`**；248K 测试第二段复用 `248,241` tokens 也仅用 **`77 ms`**。
+3. **防短对话污染与持久化机械盘二级缓存**：
+   - 在 `23.5 GiB` 内存对话缓存（`--conversation-cache-mib 24064`）中将槽位放到 **`--conversation-cache-slots 16`**，并加上 **`--conversation-cache-min-tokens 2048`**——实测 `41` tokens 的短请求会直接打印 `skip parking` 跳过停靠，不挤占长上下文槽位；
+   - 即使服务器当前没有配备 SSD，对溢出目录所在机械盘实测 `O_DIRECT`（绕过系统页缓存）顺序写入 **`177 MB/s`**、顺序读取 **`178 MB/s`**——冷盘捞回一份 `~2.6 GiB` 256K 缓存也只需十余秒，比 GPU 重算 `146.4 s` 快近一个数量级；
+   - 进一步打开 **`--conversation-spill-mib 393216`（`384 GiB` 上限）** 与 **`--conversation-spill-persist`**，既能按需在硬盘里接力容纳 **128 个以上接近满载的 256K 长会话**，又能在重启推理服务后直接继承已有磁盘索引。
+
+至于多路并发能力：目前生产端依然保持 **`total_slots = 1`**（FIFO 排队 + 16 槽内存热缓存 + 384 GiB 持久化溢出层）。虽然 Strata 单卡支持 `--batch` 最多 `8` 并发（`PARALLEL_MAX = 8`），但在 22 GiB 显存、全专家已占 `16.25 GiB` 且仅余 `~1.1 GiB` 的状态下，强开多槽会挤出常驻专家、拖慢整体吞吐；对个人或小团队多会话交替使用而言，单路全速配合多级缓存体感最佳。
+
+### 当前生产关键启动配置
+
+```text
+--kv int8 --max-context 262144 --kv-resident 32768 --prefill 4096
+--ple-gguf ~/models/Qwen4-35B-A3B/BF16/Qwen4-35B-A3B-BF16-00003-of-00003.gguf
+--draft dflash2
+--draft-model ~/models/Qwen4-35B-A3B-Dflash2/qwen4-dflash2.q4_0.pack
+--draft-fallback none --draft-tap block-input
+--spec 6 --draft-conf 0.35
+--mtp-draft-vocab ~/models/Qwen4-35B-A3B-Dflash2/draft_vocab_zh_55k.bin
+--vision
+--conversation-cache-mib 24064 --conversation-cache-slots 16
+--conversation-cache-min-tokens 2048
+--conversation-spill-mib 393216 --conversation-spill-persist
+```
+
+配套环境变量（写入启动配置 JSON 的 `env`）：
+
+```json
+{
+  "STRATA_KV_PREFETCH": "1",
+  "STRATA_CACHE_MESSAGE_BOUNDARY": "1"
+}
 ```
 
 ### 管理服务
@@ -114,5 +191,11 @@ python3 terminal/tools/dflash2_pack.py \
 ## 参考
 
 - [Qwen4-35B-A3B 官方模型卡](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+- [Unsloth Qwen4-35B-A3B GGUF 仓库（含 BF16 PLE 拆分文件）](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
+- [SC117 Qwen4-35B-A3B Abliterated UD-GGUF](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF)
 - [DFlash2 草稿权重](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+- [Strata 引擎上游仓库（Niko1221/Strata）](https://github.com/Niko1221/Strata)
+- [Strata DFlash2 适配分支（ferstar/Strata）](https://github.com/ferstar/Strata)
 - [Strata 草稿词表调优讨论](https://github.com/Niko1221/Strata/pull/7957)
+- [Strata 长上下文异步 KV 预取文档（KV_PREFETCH）](https://github.com/Niko1221/Strata/blob/main/docs/KV_PREFETCH.md)
+- [Strata 对话边界缓存文档（MESSAGE_BOUNDARY_CACHE）](https://github.com/Niko1221/Strata/blob/main/docs/MESSAGE_BOUNDARY_CACHE.md)
