@@ -1,11 +1,11 @@
 ---
-title: "单张 RTX 2080 Ti 跑 Qwen4-35B-A3B：从 131 到 184 tok/s，再到 BF16 PLE 与 256K 长上下文优化"
+title: "单张 RTX 2080 Ti 跑 Qwen4-35B-A3B：从 131 到 184 tok/s，再到 BF16 PLE、256K 与 0.1.76 Turing 融合调优"
 pubDate: '2026-12-06T08:16:00+08:00'
-modDate: 2026-12-07T10:36:00+08:00
+modDate: 2026-12-08T08:50:00+08:00
 draft: false
 author: "Armyja"
-tags: ["LLM", "Qwen4", "Strata", "DFlash2", "CUDA", "RTX 2080 Ti", "256K"]
-description: "在 22 GiB RTX 2080 Ti、94 GiB 内存和机械硬盘上部署 Qwen4-35B-A3B，完整记录 DFlash2 调优、无损 BF16 PLE 锁内存、256K 上下文扩展与多级前缀缓存实践。"
+tags: ["LLM", "Qwen4", "Strata", "DFlash2", "CUDA", "RTX 2080 Ti", "256K", "OpenZL"]
+description: "在 22 GiB RTX 2080 Ti、94 GiB 内存和机械硬盘上部署 Qwen4-35B-A3B，完整记录 DFlash2 调优、无损 BF16 PLE 锁内存、256K 上下文扩展、0.1.76 Turing 融合算子升级与 OpenZL/io_uring 缓存实践。"
 ---
 
 一张扩容到 22 GiB 的 RTX 2080 Ti，配上 94 GiB 内存和几块机械硬盘，能把 Qwen4-35B-A3B 跑到多快？在这台 Ubuntu 22.04 服务器上，四个固定任务的平均解码速度从 **130.7 提升到 183.8 tok/s**，其中数学样例达到 **246.6 tok/s**。最关键的一步是换成更小的草稿模型，把显存腾给主模型的专家权重。
@@ -163,6 +163,58 @@ python3 terminal/tools/dflash2_pack.py \
 
 至于多路并发能力：目前生产端依然保持 **`total_slots = 1`**（FIFO 排队 + 16 槽内存热缓存 + 384 GiB 持久化溢出层）。虽然 Strata 单卡支持 `--batch` 最多 `8` 并发（`PARALLEL_MAX = 8`），但在 22 GiB 显存、全专家已占 `16.25 GiB` 且仅余 `~1.1 GiB` 的状态下，强开多槽会挤出常驻专家、拖慢整体吞吐；对个人或小团队多会话交替使用而言，单路全速配合多级缓存体感最佳。
 
+---
+
+## 第三轮升级：Strata 0.1.76、Turing 融合 Prefill 与 OpenZL / io_uring 缓存
+
+2026 年 12 月 8 日，Strata 上游 `Niko1221/Strata` 发布 `v0.2.28` / Engine `0.1.76` 超级整合更新（[PR #8211](https://github.com/Niko1221/Strata/pull/8211)），正式收编了此前我们自编译使用的 Qwen4 CUDA DFlash2（`#7927`），同时补入了 Turing `sm_75` 的 65 KB 共享内存 GDN 分块修复（`#8467`）、DFlash2 复用 `--prefill-head-alias`（`#8480`）、`ShadowSam` / `UBTree` 与 `STRATA_NV8211=1` 可选开关。
+
+趁着这次上游主线更新，我将生产引擎从 `0.1.74.2` 升级到了 **`0.1.76` 底座 + `sm_75` 社区专项 PR + 持久化 NVMe 缓存层**（提前为后续加装 NVMe SSD 做好准备）。
+
+### 1. 源码底座与完整 Commit ID 溯源
+
+本轮在 `ferstar/Strata` 的 `feat/nvme-l3-openzl` 分支（已合并上游 `0.1.76`，并集成 [PR #8512](https://github.com/Niko1221/Strata/pull/8512) `io_uring` 异步 L3 恢复与 [PR #8529](https://github.com/Niko1221/Strata/pull/8529) OpenZL 快照压缩）之上，干净 cherry-pick 了三组面向 `sm_75` 与 256K 长上下文的社区优化：
+
+| 阶段 / 来源 | 说明 | 上游 / 原 Commit ID | 本地构建分支 Commit ID |
+| --- | --- | --- | --- |
+| 升级前旧基线 | `ferstar/Strata` `feat/cuda-dflash2-qwen4`（含 `#7927` + `#5137`） | `f07b03f4704e725cae695115e5400d3afb6d0309` | 已备份至 `~/.local/share/strata-dflash2.bak-0174` |
+| 上游主线 `0.1.76` | `Niko1221/Strata` `main`（合入 `#8211`、`#7927`、`#8467`、`#8480` 等） | `7f7dda380ce302f21439c5ad7f94d854f6048afd` | 已包含在底座 |
+| NVMe L3 + OpenZL 底座 | `ferstar/Strata` `feat/nvme-l3-openzl`（合并 `7f7dda38` + `#8512` + `#8529`） | `e51ede5188272d275cd67512e1bac5bcd2237df5` | 底座 HEAD（前置 `f01d620e30ab173cae158189620bf38e408f7900`、`71ae13e5701b63919a12b506dc7e42b58ddd70ce`） |
+| `facebook/openzl` 依赖 | `#8529` 对应的 OpenZL 固定源码版本 | `d456607d5593b2cf080a97e7aae5edeaa9f7e831` | 静态编译至 `~/.local/opt/openzl` |
+| [PR #5137](https://github.com/Niko1221/Strata/pull/5137) | Turing `sm_75` 5–8 列交错 MMVQ | `fdf8c7c6eaacebb06f7be61755b6b7ccf8a03ed9` | `33429d0a33b8e574c1ccb1f2a22e5062663157e9` |
+| [PR #8661](https://github.com/Niko1221/Strata/pull/8661) | Turing `sm_75` 融合 Prefill Down 核（`IQ3_S`/`IQ4_XS`/`Q4_K`/`Q5_K`/`Q6_K`） | `22d81e90f817ec96ce86df00320922d5880d61f8`..`2f35d083946a679a2abf718c4d25e9db37c90a55` | `a0c5059313e90d1147003023e5496a788f595f0f`、`5f8e843cf0d2bf4507c50398516864740ad8e870`、`e16c3732c203f532fb9047ef142f9686987e5657`、`f21f5305d1d68a22ac168ba9acea0d4d9842f6c3`、`08e51d1b91f6d05c7388e474fdc9870d70a20280` |
+| [PR #8516](https://github.com/Niko1221/Strata/pull/8516) | 全 CUDA 构建放开 `STRATA_SELECT_LONG` 256K 选块 | `19a4d9ceff82d10c37869371359d978d6e45f789` | `775c2715d8dd61c87e91b47471e4e7f2a9db5e75` |
+| [PR #8527](https://github.com/Niko1221/Strata/pull/8527) | `sm_70+` `__match_any_sync` 直方图与 `NQ=16` DX | `fa49bd8ec980d00937f6b7f5bd74c31127ec0e0a` | `a7ca0ea5c610dfe93f9442ebf13713c6f387ea0f` |
+| 本地兼容性修复 | 适配 Ubuntu 22.04 `liburing 2.1` | — | `94d881cfb6c6915d21d6162963ae44fddf992268` |
+
+### 2. 编译依赖与 Ubuntu 22.04 适配说明
+
+- **系统依赖**：安装 `liburing-dev`、`libssl-dev`、`libzstd-dev`、`liblz4-dev`，并将 `facebook/openzl`（`d456607d`）静态安装到 `~/.local/opt/openzl`，构建 Strata 时通过 `-DCMAKE_PREFIX_PATH="$HOME/.local/opt/openzl"` 与 `-DSTRATA_NVME_L3_OPENZL=ON` 启用 `STRATA_SESSION_URING`、`STRATA_SESSION_OPENZL` 和 `STRATA_SESSION_SHA256`。
+- **`liburing 2.1` 编译兼容**：Ubuntu 22.04 官方源自带 `liburing 2.1`，不包含 `liburing 2.2+` 新增的 `io_uring_sqe_set_data64` / `io_uring_cqe_get_data64`。在 `engine/src/core/conversation_read_ahead.hpp` 中将其替换为直接读写 `sqe->user_data` 和 `event->user_data`（提交 `94d881cf`），即可顺利编译通过。
+- **同步更新 `terminal/` 运行时脚本**：除了替换 `strata` 二进制，还将配套的 `terminal/` 目录一并部署，确保 `0.1.76` 的服务器路由参数与自定义 GGUF 识别（`#8092` / `#8472`）与引擎保持匹配。
+
+### 3. 升级后同机热缓存 A/B 实测
+
+升级后引擎日志明确打印：
+
+```text
+strata: prompt kernels: chunks of 1024 tokens or more run 40 of 40 layers on the fused kernels; shorter chunks run 40 on the staged fused entry.
+```
+
+此前旧版 `UD-IQ4_XS` 只有 `40 of 40 layers on the int8 kernels`，叠加 `#8661` 后 **40/40 层全部命中 Turing 融合 Prefill 内核**。使用同一套 `bench_qwen4.py`（`effort=off`，`temperature=0`）在同机热页缓存下对比升级前后：
+
+| 测试项 | 升级前 `0.1.74.2` | 升级后 `0.1.76` 融合版 | 变化幅度 |
+| --- | ---: | ---: | ---: |
+| `ctx5k_needle` Prefill（6,312 tokens） | `1,834.6 tok/s`（TTFT `3.44 s`） | **`2,077.2 tok/s`**（TTFT **`3.04 s`**，引擎内 `2,133.8 tok/s`） | **+13.2%** |
+| `math_check` Decode | `225.9 tok/s` | **`250.1 tok/s`** | **+10.7%** |
+| `code` Decode | `190.1 tok/s` | **`192.0 tok/s`** | **+1.0%** |
+| `zh_long` Decode | `131.9 tok/s` | `131.8 tok/s` | -0.1% |
+
+几点客观说明：
+- **长上下文融合红利更明显**：在 `6.3K` 找针里已经录得 `+13.2%` Prefill 提升；按 `#8661` 的 Turing 实测规律，进入 16K–60K+ 上下文后融合路径的收益通常还会继续放大。
+- **首次冷启 SHA-256 校验**：启用 `STRATA_SESSION_SHA256` 后，新版第一次启动会对模型主干与 `38.15 GiB` BF16 PLE 等文件做一次 SHA-256 指纹校验并写入 `~/conversation-spill/deployment.hashes`，后续重启直接复用索引；同时生成了新的部署命名空间目录用于存放 OpenZL 压缩会话。
+- **先上特性、后换硬件**：当前服务器仍暂用机械盘，但 `io_uring` 与 OpenZL 开关已经提前跑通；待后续换上 NVMe SSD 后，重启恢复超长历史对话无需再重新编译引擎。
+
 ### 当前生产关键启动配置
 
 ```text
@@ -184,9 +236,15 @@ python3 terminal/tools/dflash2_pack.py \
 ```json
 {
   "STRATA_KV_PREFETCH": "1",
-  "STRATA_CACHE_MESSAGE_BOUNDARY": "1"
+  "STRATA_CACHE_MESSAGE_BOUNDARY": "1",
+  "STRATA_NV8211": "1",
+  "STRATA_SELECT_LONG": "1",
+  "STRATA_SESSION_READ": "async",
+  "STRATA_SESSION_COMPRESS": "openzl"
 }
 ```
+
+> 注：`STRATA_PF_FUSED`、`STRATA_PF_FUSED_SM75`、`STRATA_PF_FUSED_KQ`、`STRATA_PF_FUSED_SM75_DN` 与 `STRATA_SM75_PERF` 在该无 MMQ 构建中默认自动开启，无需手动再写一遍。
 
 ### 管理服务
 
@@ -207,7 +265,12 @@ python3 terminal/tools/dflash2_pack.py \
 - [SC117 Qwen4-35B-A3B Abliterated UD-GGUF](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF)
 - [DFlash2 草稿权重](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
 - [Strata 引擎上游仓库（Niko1221/Strata）](https://github.com/Niko1221/Strata)
-- [Strata DFlash2 适配分支（ferstar/Strata）](https://github.com/ferstar/Strata)
+- [Strata v0.2.28 / Engine 0.1.76 发布说明](https://github.com/Niko1221/Strata/releases/tag/v0.2.28)
+- [Strata #8211 Qwen4 CUDA 超级整合 PR](https://github.com/Niko1221/Strata/pull/8211)
+- [Strata #8661 Turing 融合 Prefill Down 核](https://github.com/Niko1221/Strata/pull/8661)
+- [Strata #8516 / #8527 256K QSA 选块优化](https://github.com/Niko1221/Strata/pull/8516)
+- [Strata #8512 / #8529 NVMe L3 io_uring 与 OpenZL 快照](https://github.com/Niko1221/Strata/pull/8529)
+- [Strata DFlash2 与 NVMe 缓存分支（ferstar/Strata）](https://github.com/ferstar/Strata)
 - [Strata 草稿词表调优讨论](https://github.com/Niko1221/Strata/pull/7957)
 - [Strata 长上下文异步 KV 预取文档（KV_PREFETCH）](https://github.com/Niko1221/Strata/blob/main/docs/KV_PREFETCH.md)
 - [Strata 对话边界缓存文档（MESSAGE_BOUNDARY_CACHE）](https://github.com/Niko1221/Strata/blob/main/docs/MESSAGE_BOUNDARY_CACHE.md)
