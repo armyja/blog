@@ -1,11 +1,10 @@
 ---
-title: "单张 RTX 2080 Ti 跑 Qwen4-35B-A3B：从 131 到 184 tok/s，再到 BF16 PLE、256K 与 0.1.76 Turing 融合调优"
+title: "单张 RTX 2080 Ti 跑 Qwen4-35B-A3B：184 tok/s、256K 上下文与 NVMe 缓存调优"
 pubDate: '2026-12-06T08:16:00+08:00'
-modDate: 2026-12-08T08:50:00+08:00
+modDate: 2026-12-12T08:35:00+08:00
 draft: false
-author: "Armyja"
 tags: ["LLM", "Qwen4", "Strata", "DFlash2", "CUDA", "RTX 2080 Ti", "256K", "OpenZL"]
-description: "在 22 GiB RTX 2080 Ti、94 GiB 内存和机械硬盘上部署 Qwen4-35B-A3B，完整记录 DFlash2 调优、无损 BF16 PLE 锁内存、256K 上下文扩展、0.1.76 Turing 融合算子升级与 OpenZL/io_uring 缓存实践。"
+description: "用 22 GiB RTX 2080 Ti 和 94 GiB 内存部署 Qwen4-35B-A3B：从 DFlash2、BF16 PLE 和 256K 上下文，到 NVMe 缓存恢复提速 28%–38% 的实测。"
 ---
 
 一张扩容到 22 GiB 的 RTX 2080 Ti，配上 94 GiB 内存和几块机械硬盘，能把 Qwen4-35B-A3B 跑到多快？在这台 Ubuntu 22.04 服务器上，四个固定任务的平均解码速度从 **130.7 提升到 183.8 tok/s**，其中数学样例达到 **246.6 tok/s**。最关键的一步是换成更小的草稿模型，把显存腾给主模型的专家权重。
@@ -116,7 +115,7 @@ python3 terminal/tools/dflash2_pack.py \
 | **处理器** | **双路 Intel Xeon E5-2680 v4 @ 2.40GHz** | 2 颗共 **28 核 56 线程**（2 个 NUMA 节点），负责视觉编码器及主机侧调度 |
 | **内存** | **6 × 16 GB DDR4-2400 Multi-bit ECC**（系统可用 `94 GiB`） | 8 槽插满 6 条（仍余 2 条空槽可继续扩充），足够同时锁住 `38.15 GiB` BF16 N-gram 表、`16.25 GiB` 专家池和 `23.5 GiB` 对话热缓存 |
 | **显卡** | **RTX 2080 Ti 魔改 22 GiB**（原厂 `250 W` 功耗墙） | 全部 `10,240` 个专家常驻显存，加上 DFlash2 与 32K KV 窗口 |
-| **存储** | **7200 转 SATA 机械硬盘**（未配 SSD） | 存放模型权重与高达 `384 GiB` 的持久化会话溢出缓存 |
+| **存储（此阶段）** | **SATA 机械硬盘**（尚未安装 SSD） | 存放模型权重与高达 `384 GiB` 的持久化会话溢出缓存 |
 
 ### 1. PLE（N-gram）表无损升级为 BF16 并锁入物理内存
 
@@ -177,7 +176,7 @@ python3 terminal/tools/dflash2_pack.py \
 
 | 阶段 / 来源 | 说明 | 上游 / 原 Commit ID | 本地构建分支 Commit ID |
 | --- | --- | --- | --- |
-| 升级前旧基线 | `ferstar/Strata` `feat/cuda-dflash2-qwen4`（含 `#7927` + `#5137`） | `f07b03f4704e725cae695115e5400d3afb6d0309` | 已备份至 `~/.local/share/strata-dflash2.bak-0174` |
+| 升级前旧基线 | `ferstar/Strata` `feat/cuda-dflash2-qwen4`（含 `#7927` + `#5137`） | `f07b03f4704e725cae695115e5400d3afb6d0309` | 保留升级前的可回滚构建 |
 | 上游主线 `0.1.76` | `Niko1221/Strata` `main`（合入 `#8211`、`#7927`、`#8467`、`#8480` 等） | `7f7dda380ce302f21439c5ad7f94d854f6048afd` | 已包含在底座 |
 | NVMe L3 + OpenZL 底座 | `ferstar/Strata` `feat/nvme-l3-openzl`（合并 `7f7dda38` + `#8512` + `#8529`） | `e51ede5188272d275cd67512e1bac5bcd2237df5` | 底座 HEAD（前置 `f01d620e30ab173cae158189620bf38e408f7900`、`71ae13e5701b63919a12b506dc7e42b58ddd70ce`） |
 | `facebook/openzl` 依赖 | `#8529` 对应的 OpenZL 固定源码版本 | `d456607d5593b2cf080a97e7aae5edeaa9f7e831` | 静态编译至 `~/.local/opt/openzl` |
@@ -215,7 +214,7 @@ strata: prompt kernels: chunks of 1024 tokens or more run 40 of 40 layers on the
 - **首次冷启 SHA-256 校验**：启用 `STRATA_SESSION_SHA256` 后，新版第一次启动会对模型主干与 `38.15 GiB` BF16 PLE 等文件做一次 SHA-256 指纹校验并写入 `~/conversation-spill/deployment.hashes`，后续重启直接复用索引；同时生成了新的部署命名空间目录用于存放 OpenZL 压缩会话。
 - **先上特性、后换硬件**：当前服务器仍暂用机械盘，但 `io_uring` 与 OpenZL 开关已经提前跑通；待后续换上 NVMe SSD 后，重启恢复超长历史对话无需再重新编译引擎。
 
-### 当前生产关键启动配置
+### 0.1.76 阶段的启动配置
 
 ```text
 --kv int8 --max-context 262144 --kv-resident 32768 --prefill 4096
@@ -246,17 +245,44 @@ strata: prompt kernels: chunks of 1024 tokens or more run 40 of 40 layers on the
 
 > 注：`STRATA_PF_FUSED`、`STRATA_PF_FUSED_SM75`、`STRATA_PF_FUSED_KQ`、`STRATA_PF_FUSED_SM75_DN` 与 `STRATA_SM75_PERF` 在该无 MMQ 构建中默认自动开启，无需手动再写一遍。
 
-### 管理服务
+## 第四轮：换上 NVMe 后，哪项优化真正值得上线？
 
-在这台服务器上，我用以下三个脚本管理同一个 Strata profile：
+加装 NVMe 后，模型与持久化会话缓存迁到 SSD，部署升级为 [Strata v0.2.29 / Engine 0.1.77](https://github.com/Niko1221/Strata/releases/tag/v0.2.29)。源码基线是 `3c18849d`，在其上保留了 [NVMe L3 / OpenZL 补丁栈](https://github.com/Niko1221/Strata/pull/8512)，包括 `cee96822`（流式恢复 OpenZL 张量块）和 `b90822b8`（流式快照前清理延迟的 GDN 状态）。后续分支上另外两个提交分别与这两项运行时改动等价，没必要重复叠加。
 
-```bash
-~/bin/start-qwen4-abliterated.sh
-~/bin/status-qwen4-abliterated.sh
-~/bin/stop-qwen4-abliterated.sh
+模型仍是 `UD-IQ4_XS`、BF16 PLE、Q4_0 DFlash2，保持 **250 W**、**256K** 上下文、**32K 常驻 INT8 KV** 和单路生成。视觉缓存保留上限从 64 增至 **512 张**，这是缓存保留上限，不是单次请求的输入额度。
+
+### 上线：把 NVMe 读取队列从 4 调到 8
+
+我把同一份约 90K token 的会话快照复制到各组独立的测试缓存目录，重启引擎后发同一个续聊请求。所有组都复用了 **90,397 tokens**，不用重算整段上下文。两轮颠倒 QD4 与 QD8 的执行顺序，降低固定先后顺序带来的偏差。
+
+| 配置 | 第一轮首字延迟 | 反顺序复测 | 页锁定读取缓冲 |
+| --- | ---: | ---: | ---: |
+| `io_uring`，队列深度 4 | 2.830 s | 2.801 s | 16 MiB |
+| 同步 `pread`，队列深度 4 | 2.233 s | — | 16 MiB |
+| **`io_uring`，队列深度 8** | **1.742 s** | **2.022 s** | 32 MiB |
+
+两轮首字延迟分别降低 **38%** 和 **28%**。反顺序复测中，引擎记录的恢复流水线等待从 **588 ms** 降到 **126 ms**。代价是恢复时多用 **16 MiB 主机页锁定内存**；没有换量化、没有改 KV 精度，也没有提高 GPU 功耗上限。已上线的唯一额外调参是：
+
+```json
+{
+  "STRATA_SESSION_READ": "async",
+  "STRATA_SESSION_READ_QD": "8",
+  "STRATA_SESSION_COMPRESS": "openzl"
+}
 ```
 
-状态脚本输出 JSON，看到 `generation_ready: true` 就可以开始调用。实机状态报告给出的 API 是 `http://127.0.0.1:8080`，OpenAI 兼容路径从 `/v1` 开始。
+上线后检查了模型已加载、原有 **303 个持久化会话**被重新接管，以及真实短请求能生成。这是同一份合成快照的单机 A/B，不是生产 P95。已经在内存中命中的续聊不用读 NVMe，首字约 `0.14–0.16 s`，调整队列对它几乎没有影响。
+
+### 测过，但没有上线
+
+| 候选 | 这台卡的结果 | 取舍 |
+| --- | --- | --- |
+| 预填充分块 `4096 → 8192` | 三个约 17K–49K 的冷请求首字合计 `39.377 → 37.020 s`（降约 6%）；另一次约 90K 冷请求 `40.645 → 37.368 s`（降约 8%）。短请求未见收益。 | 文本检索、工具调用和看图样本一致，但不能据此保证任意提示等价，保留 `4096`。 |
+| [Turing QSA #9295](https://github.com/Niko1221/Strata/pull/9295) | 固定开关时通过本卡逐位验证，但三个冷请求合计 `39.377 → 39.763 s`，没有整机收益；从关闭切到开启 `V2T` 则改变了 3 组注意力输出哈希。 | 不叠加补丁，不开 `V2T`。 |
+| 显式开启原版 SM75 专家路径 / [W8 #9283](https://github.com/Niko1221/Strata/pull/9283) | 原版开关没有额外收益；W8 的参考测试超时，未完成逐位验证。 | 两者都不改；超时不等于 W8 算错。 |
+| DFlash2 草稿长度 `6 → 8` | 同一个 192-token 样本由 `169.3` 降为 `165.2 tok/s`，草稿接受率由 `64.2%` 降至 `61.1%`。 | 保留 `6`。 |
+
+最值得记住的不是哪条内核快几个百分点，而是**有没有命中长会话缓存**：同一条 90K 提示，冷跑约 **40.65 s**，重启后走 NVMe 约 **3.04 s**，进程内热续聊约 **0.21 s**。先避免重算，再优化恢复路径，收益更直接。
 
 ## 参考
 
@@ -266,6 +292,7 @@ strata: prompt kernels: chunks of 1024 tokens or more run 40 of 40 layers on the
 - [DFlash2 草稿权重](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
 - [Strata 引擎上游仓库（Niko1221/Strata）](https://github.com/Niko1221/Strata)
 - [Strata v0.2.28 / Engine 0.1.76 发布说明](https://github.com/Niko1221/Strata/releases/tag/v0.2.28)
+- [Strata v0.2.29 / Engine 0.1.77 发布说明](https://github.com/Niko1221/Strata/releases/tag/v0.2.29)
 - [Strata #8211 Qwen4 CUDA 超级整合 PR](https://github.com/Niko1221/Strata/pull/8211)
 - [Strata #8661 Turing 融合 Prefill Down 核](https://github.com/Niko1221/Strata/pull/8661)
 - [Strata #8516 / #8527 256K QSA 选块优化](https://github.com/Niko1221/Strata/pull/8516)
